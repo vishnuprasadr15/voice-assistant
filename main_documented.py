@@ -217,6 +217,7 @@ class VoiceAssistant:
                             f"{perf_counter() - request_started_at:.2f}s",
                             flush=True,
                         )
+                        print("[metrics] === Voice chat ended ===\n", flush=True)
             except Exception as error:
                 print(f"TTS error: {error}")
             finally:
@@ -309,6 +310,7 @@ class App(tk.Tk):
         try:
             # This timestamp measures the full request after the user stops recording.
             request_started_at = perf_counter()
+            print("\n[metrics] === Voice chat started ===", flush=True)
             audio_started_at = perf_counter()
             wav_data = self.assistant.stop_recording()
             print(
@@ -331,6 +333,7 @@ class App(tk.Tk):
             # Stage 3: ask the UI thread to start local speech playback.
             self.events.put(("speak", (answer, request_started_at)))
         except Exception as error:
+            print(f"[metrics] === Voice chat ended with error: {error} ===\n", flush=True)
             self.events.put(("error", str(error)))
 
     def _drain_events(self) -> None:
