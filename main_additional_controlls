@@ -1,0 +1,682 @@
+"""Accessible push-to-talk voice assistant.
+
+This file contains the entire desktop application.  The processing flow is:
+
+1. The user starts and stops microphone recording from the Tkinter interface.
+2. Microphone samples are collected and saved in memory as a WAV file.
+3. The configured speech-to-text deployment converts the WAV file into text.
+4. The configured GPT deployment creates a concise reply, using recent chat history.
+5. The reply is displayed in the UI and spoken by the local Windows TTS engine.
+
+Timing messages labelled ``[metrics]`` are printed to the terminal to make it
+easy to identify whether recording preparation, transcription, GPT, or local
+speech playback is the slowest stage.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import queue
+import re
+import threading
+import httpx
+from dataclasses import dataclass
+from time import perf_counter
+from typing import Callable
+
+import pyttsx3
+import sounddevice as sd
+import soundfile as sf
+import tkinter as tk
+from dotenv import load_dotenv
+from openai import OpenAI
+from tkinter import scrolledtext, ttk
+
+import pythoncom
+
+# Audio capture format. 16 kHz mono is a compact, speech-friendly WAV format.
+SAMPLE_RATE = 16_000
+CHANNELS = 1
+
+# This instruction is always sent before the user conversation so replies stay
+# brief and work well when read aloud by the local text-to-speech engine.
+SYSTEM_PROMPT = (
+    "You are a helpful voice assistant. Give concise, clear answers in plain "
+    "language. Do not use markdown tables; your response will be read aloud."
+)
+
+EMOTION_PATTERN = re.compile(r"^EMOTION:\s*([^\n]+)\n?", re.IGNORECASE)
+
+# Progress values used by the UI. The bar advances as each asynchronous stage starts
+# or completes; exact API durations appear below it.
+METRIC_PROGRESS = {
+    "Audio preparation": 15,
+    "Transcribing…": 25,
+    "Speech-to-text": 45,
+    "Generating answer…": 55,
+    "LLM response": 75,
+    "Text response ready": 82,
+    "Starting audio output…": 86,
+    "TTS engine startup": 90,
+    "Text-to-speech playback": 98,
+    "End-to-end voice response": 100,
+    "End-to-end text response": 100,
+}
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Configuration loaded once from environment variables or the ``.env`` file.
+
+    ``frozen=True`` prevents application code from accidentally changing a
+    connection or model setting after startup.
+    """
+
+    endpoint: str
+    api_key: str
+    api_version: str
+    whisper_deployment: str
+    gpt_deployment: str
+    voice_rate: int
+
+    @classmethod
+    def from_environment(cls) -> "Settings":
+        """Read required connection settings and optional voice/model settings.
+
+        ``load_dotenv`` loads values from a local ``.env`` file into the process
+        environment. The API key itself is never printed or written to the UI.
+        """
+        load_dotenv()
+        # Fail early with a clear message instead of failing later during an API call.
+        required = ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_KEY")
+        missing = [name for name in required if not os.getenv(name)]
+        if missing:
+            raise RuntimeError("Missing required configuration: " + ", ".join(missing))
+        return cls(
+            endpoint=os.environ["AZURE_OPENAI_ENDPOINT"].rstrip("/"),
+            api_key=os.environ["AZURE_OPENAI_API_KEY"],
+            api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21"),
+            whisper_deployment=os.getenv("AZURE_WHISPER_DEPLOYMENT", "genailab-maas-whisper"),
+            gpt_deployment=os.getenv("AZURE_GPT_DEPLOYMENT", "genailab-maas-gpt-4o"),
+            voice_rate=int(os.getenv("VOICE_RATE", "175")),
+        )
+
+
+@dataclass(frozen=True)
+class AnalysisOptions:
+    """Per-chat options selected in the application interface."""
+
+    language: str
+    audio_quality: str
+    speech_clarity: str
+    response_length: str
+
+    def transcription_prompt(self) -> str:
+        """Give the transcription model useful context without changing speech."""
+        parts = [
+            "Transcribe speech faithfully. Preserve each spoken language and do not translate.",
+            "If speakers overlap or words are genuinely unintelligible, write [unclear] instead of guessing.",
+        ]
+        if self.audio_quality == "High noise":
+            parts.append("The recording has substantial background noise; focus on clear speech only.")
+        elif self.audio_quality == "Some noise":
+            parts.append("The recording may contain background noise.")
+        if self.speech_clarity == "Heavy stammering":
+            parts.append("The speaker may stammer. Preserve intended words and avoid inventing missing words.")
+        if self.language != "Auto-detect / mixed":
+            parts.append(
+                f"The expected primary language is {self.language}. "
+                "Use this only as a hint and preserve any other spoken languages."
+            )
+        return " ".join(parts)
+
+    def response_instruction(self) -> str:
+        """Turn the selected answer length into a direct LLM instruction."""
+        choices = {
+            "Short": "Reply in one or two short sentences.",
+            "Long": "Give a detailed but clear answer in several short paragraphs when useful.",
+        }
+        return choices.get("Medium", "Give a clear answer of about one short paragraph.") if self.response_length == "Medium" else choices[self.response_length]
+
+
+def build_system_prompt(options: AnalysisOptions) -> str:
+    """Build one prompt that requests an answer and a text-based emotion label."""
+    return (
+        SYSTEM_PROMPT
+        + "\n"
+        + options.response_instruction()
+        + "\nFirst output exactly one line in this format: EMOTION: <label>. "
+        "Choose one label from neutral, happy, frustrated, angry, sad, anxious, confused, or unclear. "
+        "Determine it only from the user's words; do not claim to detect vocal tone. "
+        "On the following line, provide the answer for the user."
+    )
+
+
+class VoiceAssistant:
+    """Own the audio, AI-client, conversation-history, and local-speech work.
+
+    The UI class calls this class for all non-visual work. Keeping this logic
+    outside the UI makes the recording and model steps easier to understand and
+    test independently.
+    """
+
+    def __init__(self, settings: Settings):
+        """Create one reusable API client and initialise recording state."""
+        self.settings = settings
+        # A single client reuses HTTP connections instead of opening one per request.
+        # ``verify=False`` is required by the configured gateway environment.
+        self.client = OpenAI(
+            base_url=settings.endpoint,
+            api_key=settings.api_key,
+            http_client=httpx.Client(verify=False),
+        )
+        # Each item is a {role, content} message retained for the next GPT request.
+        self.history: list[dict[str, str]] = []
+        # The sounddevice callback appends microphone blocks here while recording.
+        self.frames: list = []
+        # ``stream`` is set only while the microphone is active.
+        self.stream: sd.InputStream | None = None
+        # self.speaker = pyttsx3.init()
+        # self.speaker.setProperty("rate", settings.voice_rate)
+        # Prevent overlapping local TTS voices if two speak requests arrive together.
+        self.speech_lock = threading.Lock()
+        # The App assigns a queue-based callback so worker threads never touch Tkinter.
+        self.metric_callback: Callable[[str, float | None], None] | None = None
+
+    def _emit_metric(self, name: str, seconds: float | None = None) -> None:
+        """Print one metric and safely forward it to the UI, if configured."""
+        suffix = "" if seconds is None else f": {seconds:.2f}s"
+        print(f"[metrics] {name}{suffix}", flush=True)
+        if self.metric_callback is not None:
+            self.metric_callback(name, seconds)
+
+    def start_recording(self) -> None:
+        """Start collecting microphone audio blocks in a non-blocking callback."""
+        # Stop an older reply before listening for a new question.
+        self.stop_speaking()
+        self.frames = []
+
+        def callback(indata, _frames, _time, status):
+            """Receive one microphone block from sounddevice's audio thread."""
+            if status:
+                # A status warning is ignored here so a transient device warning
+                # does not crash the GUI. No block is added for that callback.
+                return
+            # Copy because sounddevice reuses its internal input buffer.
+            self.frames.append(indata.copy())
+
+        # Creating the stream does not record yet; ``start`` below activates it.
+        self.stream = sd.InputStream(
+            samplerate=SAMPLE_RATE, channels=CHANNELS, callback=callback, dtype="float32"
+        )
+        self.stream.start()
+
+    def stop_recording(self) -> bytes:
+        """Stop the microphone and return all captured audio as WAV bytes."""
+        if not self.stream:
+            raise RuntimeError("Recording has not started.")
+        # Release the microphone device before doing slower processing work.
+        self.stream.stop()
+        self.stream.close()
+        self.stream = None
+        if not self.frames:
+            raise RuntimeError("No audio was captured. Try again and check your microphone.")
+        # Join individual microphone blocks into one NumPy audio array.
+        audio = __import__("numpy").concatenate(self.frames, axis=0)
+        # Write a standard PCM WAV into memory; no temporary audio file is created.
+        buffer = io.BytesIO()
+        sf.write(buffer, audio, SAMPLE_RATE, format="WAV", subtype="PCM_16")
+        buffer.seek(0)
+        return buffer.read()
+
+    def transcribe(self, wav_data: bytes, options: AnalysisOptions) -> str:
+        """Send in-memory WAV audio to speech-to-text and return plain text."""
+        audio = io.BytesIO(wav_data)
+        # The API uses this filename to determine the uploaded audio type.
+        audio.name = "speech.wav"
+        started_at = perf_counter()
+        self._emit_metric("Transcribing…")
+        request = {
+            "model": self.settings.whisper_deployment,
+            "file": audio,
+            "prompt": options.transcription_prompt(),
+        }
+        # The GenAI Lab Whisper gateway rejects some ``language`` values (for
+        # example, ``ml``). Do not send that API parameter: Whisper will auto-
+        # detect the language, while the selected UI language stays in the prompt
+        # as a non-breaking hint for the transcription model.
+        result = self.client.audio.transcriptions.create(**request)
+        self._emit_metric("Speech-to-text", perf_counter() - started_at)
+        return result.text.strip()
+
+    def respond(self, transcript: str, options: AnalysisOptions) -> tuple[str, str]:
+        """Ask GPT for a reply using the system prompt and recent conversation."""
+        # Retain only the ten newest history messages to limit prompt size and delay.
+        messages = [{"role": "system", "content": build_system_prompt(options)}, *self.history[-10:]]
+        messages.append({"role": "user", "content": transcript})
+        started_at = perf_counter()
+        self._emit_metric("Generating answer…")
+        result = self.client.chat.completions.create(
+            model=self.settings.gpt_deployment, messages=messages, temperature=0.4
+        )
+        self._emit_metric("LLM response", perf_counter() - started_at)
+        raw_answer = (result.choices[0].message.content or "I could not produce a response.").strip()
+        # The label is used only in the UI; the spoken reply contains the answer alone.
+        emotion_match = EMOTION_PATTERN.match(raw_answer)
+        emotion = emotion_match.group(1).strip().title() if emotion_match else "Unclear"
+        answer = EMOTION_PATTERN.sub("", raw_answer, count=1).strip()
+        if not answer:
+            answer = "I could not produce a response."
+        # Save this completed exchange so the assistant has short-term context.
+        self.history.extend([
+            {"role": "user", "content": transcript},
+            {"role": "assistant", "content": answer},
+        ])
+        return answer, emotion
+
+    def speak(self, text: str, request_started_at: float | None = None) -> None:
+        """Speak ``text`` in a background thread so the Tkinter UI stays responsive.
+
+        ``request_started_at`` is supplied for a new response so the method can
+        print the total time from stopping the recording to playback completion.
+        It is omitted when the user selects Repeat.
+        """
+        def run() -> None:
+            """Initialise and run pyttsx3 on its own COM-enabled thread."""
+            started_at = perf_counter()
+            # Windows COM must be initialised separately inside this worker thread.
+            pythoncom.CoInitialize()
+            engine = None
+            try:
+                with self.speech_lock:
+                    # pyttsx3 uses the local operating-system voice, not a cloud TTS API.
+                    self._emit_metric("Starting audio output…")
+                    engine = pyttsx3.init()
+                    self._emit_metric("TTS engine startup", perf_counter() - started_at)
+                    engine.setProperty("rate", self.settings.voice_rate)
+                    # Queue the answer, then block this worker until playback ends.
+                    engine.say(text)
+                    engine.runAndWait()
+                    self._emit_metric("Text-to-speech playback", perf_counter() - started_at)
+                    if request_started_at is not None:
+                        self._emit_metric(
+                            "End-to-end voice response", perf_counter() - request_started_at
+                        )
+                        print("[metrics] === Voice chat ended ===\n", flush=True)
+            except Exception as error:
+                print(f"TTS error: {error}")
+            finally:
+                # Always release the local speech engine and COM resources.
+                if engine is not None:
+                    engine.stop()
+                pythoncom.CoUninitialize()
+
+        # A daemon thread ends automatically if the user closes the application.
+        threading.Thread(target=run, daemon=True).start()
+
+    def stop_speaking(self) -> None:
+        """Stop active speech when a controllable shared TTS engine is configured.
+
+        This is currently a placeholder because a new pyttsx3 engine is created
+        inside each background thread. The UI keeps this method so a future shared
+        engine implementation can support a real Stop button without UI changes.
+        """
+        # with self.speech_lock:
+        #     self.speaker.stop()
+        pass
+
+
+class App(tk.Tk):
+    """Tkinter desktop interface and safe bridge between worker threads and UI."""
+
+    def __init__(self, assistant: VoiceAssistant):
+        """Create widgets, keyboard shortcuts, and the worker-to-UI event queue."""
+        super().__init__()
+        self.assistant = assistant
+        self.recording = False
+        self.last_answer = ""
+        self.speak_enabled = tk.BooleanVar(value=True)
+        self.review_enabled = tk.BooleanVar(value=True)
+        self.language = tk.StringVar(value="Auto-detect / mixed")
+        self.audio_quality = tk.StringVar(value="Standard")
+        self.speech_clarity = tk.StringVar(value="Normal")
+        self.response_length = tk.StringVar(value="Medium")
+        # Worker threads place completed results here. Tkinter itself is updated
+        # only by the main thread in ``_drain_events``.
+        self.events: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.assistant.metric_callback = self._queue_metric
+        self.metrics_progress = tk.DoubleVar(value=0)
+        self.metrics_status = tk.StringVar(value="Metrics will appear when a chat starts.")
+        self.metrics_detail = tk.StringVar(value="")
+        self.metric_lines: list[str] = []
+        self.title("Accessible Azure Voice Assistant")
+        self.minsize(680, 500)
+        self._build_ui()
+        # Keyboard shortcuts provide an accessible alternative to clicking buttons.
+        self.bind("<space>", self._space_shortcut)
+        self.bind("r", self._repeat_shortcut)
+        self.bind("<Escape>", self._stop_shortcut)
+        self.bind("<Control-l>", self._clear_shortcut)
+        self.review_enabled.trace_add("write", self._update_review_controls)
+        self._update_review_controls()
+        # Check the queue every 100 ms without blocking the interface.
+        self.after(100, self._drain_events)
+
+    def _build_ui(self) -> None:
+        """Construct and lay out the status text, controls, and transcript panel."""
+        # ``weight`` lets the transcript panel expand when the window is resized.
+        frame = ttk.Frame(self, padding=20)
+        frame.grid(sticky="nsew")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(6, weight=1)
+        ttk.Label(frame, text="Azure Voice Assistant", font=("Segoe UI", 18, "bold")).grid(sticky="w")
+        self.status = tk.StringVar(value="Ready. Press Space or select Record to begin.")
+        ttk.Label(frame, textvariable=self.status, wraplength=620).grid(row=1, sticky="ew", pady=(8, 8))
+
+        metrics = ttk.LabelFrame(frame, text="Live processing metrics", padding=8)
+        metrics.grid(row=2, sticky="ew", pady=(0, 12))
+        metrics.columnconfigure(0, weight=1)
+        ttk.Progressbar(metrics, variable=self.metrics_progress, maximum=100).grid(row=0, column=0, sticky="ew")
+        ttk.Label(metrics, textvariable=self.metrics_status).grid(row=1, column=0, sticky="w", pady=(5, 0))
+        ttk.Label(metrics, textvariable=self.metrics_detail, justify="left").grid(row=2, column=0, sticky="w")
+
+        controls = ttk.Frame(frame)
+        controls.grid(row=3, sticky="w", pady=(0, 12))
+        self.record_button = ttk.Button(controls, text="Record (Space)", command=self.toggle_recording)
+        self.record_button.grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(controls, text="Repeat (R)", command=self.repeat_response).grid(row=0, column=1, padx=8)
+        ttk.Button(controls, text="Stop speech (Esc)", command=self.stop_speaking).grid(row=0, column=2, padx=8)
+        ttk.Button(controls, text="Clear (Ctrl+L)", command=self.clear_conversation).grid(row=0, column=3, padx=8)
+
+        # Controls that change how the next recorded message is processed.
+        options = ttk.LabelFrame(frame, text="Voice and response options", padding=10)
+        options.grid(row=4, sticky="ew", pady=(0, 12))
+        ttk.Checkbutton(options, text="Enable audio output (speak replies)", variable=self.speak_enabled).grid(row=0, column=0, sticky="w", padx=(0, 16))
+        ttk.Checkbutton(options, text="Review/edit transcript before asking", variable=self.review_enabled).grid(row=0, column=1, sticky="w", padx=(0, 16))
+        ttk.Label(options, text="Language").grid(row=0, column=2, sticky="w")
+        ttk.Combobox(options, textvariable=self.language, state="readonly", width=20,
+                     values=("Auto-detect / mixed", "en", "hi", "ml", "ta")).grid(row=0, column=3, padx=(4, 16))
+        ttk.Label(options, text="Audio").grid(row=0, column=4, sticky="w")
+        ttk.Combobox(options, textvariable=self.audio_quality, state="readonly", width=12,
+                     values=("Standard", "Some noise", "High noise")).grid(row=0, column=5, padx=(4, 16))
+        ttk.Label(options, text="Speech").grid(row=1, column=2, sticky="w", pady=(8, 0))
+        ttk.Combobox(options, textvariable=self.speech_clarity, state="readonly", width=20,
+                     values=("Normal", "Heavy stammering")).grid(row=1, column=3, padx=(4, 16), pady=(8, 0))
+        ttk.Label(options, text="Answer length").grid(row=1, column=4, sticky="w", pady=(8, 0))
+        ttk.Combobox(options, textvariable=self.response_length, state="readonly", width=12,
+                     values=("Short", "Medium", "Long")).grid(row=1, column=5, padx=(4, 16), pady=(8, 0))
+
+        self.review_label = ttk.Label(frame, text="Review what the assistant heard before sending it to the LLM:")
+        self.review_label.grid(row=5, sticky="w")
+        self.review_frame = ttk.Frame(frame)
+        self.review_frame.grid(row=6, sticky="nsew", pady=(4, 12))
+        self.review_frame.columnconfigure(0, weight=1)
+        self.review_frame.rowconfigure(0, weight=1)
+        self.review_text = scrolledtext.ScrolledText(self.review_frame, height=5, wrap=tk.WORD, font=("Segoe UI", 11))
+        self.review_text.grid(row=0, column=0, sticky="nsew")
+        self.confirm_button = ttk.Button(self.review_frame, text="Confirm and ask assistant", command=self.confirm_transcript, state="disabled")
+        self.confirm_button.grid(row=1, column=0, sticky="e", pady=(6, 0))
+
+        ttk.Label(frame, text="Conversation").grid(row=7, sticky="w")
+        self.transcript = scrolledtext.ScrolledText(frame, height=10, wrap=tk.WORD, font=("Segoe UI", 12), state="disabled")
+        self.transcript.grid(row=8, sticky="nsew")
+        frame.rowconfigure(8, weight=2)
+
+    def toggle_recording(self) -> None:
+        """Start recording, or stop it and launch processing in a worker thread."""
+        if self.recording:
+            # Disable the record button until processing finishes to avoid two
+            # simultaneous requests sharing the same microphone/audio state.
+            self.recording = False
+            self.record_button.configure(text="Record (Space)", state="disabled")
+            self.status.set("Processing your speech…")
+            self._start_metrics()
+            # Network calls must not run on Tkinter's main UI thread.
+            options = self._current_options()
+            review_enabled = self.review_enabled.get()
+            speak_enabled = self.speak_enabled.get()
+            threading.Thread(
+                target=self._capture_and_transcribe,
+                args=(options, review_enabled, speak_enabled),
+                daemon=True,
+            ).start()
+        else:
+            try:
+                # A new recording starts a new chat, so remove the previous timings now.
+                self._clear_metrics_for_recording()
+                self.assistant.start_recording()
+                self.recording = True
+                self.record_button.configure(text="Stop recording (Space)")
+                self.status.set("Recording. Press Space or select Stop recording when you finish.")
+            except Exception as error:
+                self._show_error(str(error))
+
+    def _current_options(self) -> AnalysisOptions:
+        """Capture the UI settings so a background task has stable values."""
+        return AnalysisOptions(
+            language=self.language.get(),
+            audio_quality=self.audio_quality.get(),
+            speech_clarity=self.speech_clarity.get(),
+            response_length=self.response_length.get(),
+        )
+
+    def _capture_and_transcribe(
+        self, options: AnalysisOptions, review_enabled: bool, speak_enabled: bool
+    ) -> None:
+        """Create a transcript, then let the user review it before an LLM call."""
+        try:
+            capture_started_at = perf_counter()
+            print("\n[metrics] === Voice chat started ===", flush=True)
+            audio_started_at = perf_counter()
+            wav_data = self.assistant.stop_recording()
+            audio_elapsed = perf_counter() - audio_started_at
+            print(f"[metrics] Audio preparation: {audio_elapsed:.2f}s", flush=True)
+            self._queue_metric("Audio preparation", audio_elapsed)
+            # Stage 1: convert spoken audio into text.
+            user_text = self.assistant.transcribe(wav_data, options)
+            if not user_text:
+                raise RuntimeError("I could not hear speech. Please try again.")
+            print(
+                f"[metrics] Time until transcript is ready: "
+                f"{perf_counter() - capture_started_at:.2f}s",
+                flush=True,
+            )
+            if review_enabled:
+                # Do not call the LLM yet. The user must confirm or edit this text first.
+                self.events.put(("review", (user_text, options)))
+            else:
+                # Review is optional: continue directly when the user turns it off.
+                self._generate_answer(user_text, options, speak_enabled)
+        except Exception as error:
+            print(f"[metrics] === Voice chat ended with error: {error} ===\n", flush=True)
+            self.events.put(("error", str(error)))
+
+    def confirm_transcript(self) -> None:
+        """Send the user-reviewed text to GPT in a background thread."""
+        user_text = self.review_text.get("1.0", tk.END).strip()
+        if not user_text:
+            self._show_error("Enter or record some text before confirming.")
+            return
+        options = self._current_options()
+        speak_enabled = self.speak_enabled.get()
+        self.confirm_button.configure(state="disabled")
+        self.record_button.configure(state="disabled")
+        self.status.set("Creating a response...")
+        threading.Thread(
+            target=self._generate_answer,
+            args=(user_text, options, speak_enabled),
+            daemon=True,
+        ).start()
+
+    def _queue_metric(self, name: str, seconds: float | None = None) -> None:
+        """Queue a metric from any worker thread for safe Tkinter display."""
+        self.events.put(("metric", (name, seconds)))
+
+    def _clear_metrics_for_recording(self) -> None:
+        """Clear completed metrics immediately when the user begins a new recording."""
+        self.metrics_progress.set(0)
+        self.metrics_status.set("Recording… Metrics will start after you stop recording.")
+        self.metric_lines = []
+        self.metrics_detail.set("")
+
+    def _start_metrics(self) -> None:
+        """Reset the progress panel before a newly recorded chat is processed."""
+        self.metrics_progress.set(5)
+        self.metrics_status.set("Preparing audio…")
+        self.metric_lines = []
+        self.metrics_detail.set("")
+
+    def _apply_metric(self, name: str, seconds: float | None) -> None:
+        """Update the progress bar and retain a compact list of completed timings."""
+        self.metrics_progress.set(max(self.metrics_progress.get(), METRIC_PROGRESS.get(name, 5)))
+        self.metrics_status.set(name if seconds is None else f"Completed: {name}")
+        if seconds is not None:
+            self.metric_lines.append(f"{name}: {seconds:.2f}s")
+            self.metrics_detail.set("\n".join(self.metric_lines[-5:]))
+
+    def _update_review_controls(self, *_args: object) -> None:
+        """Show review widgets only when the review/edit option is selected."""
+        if self.review_enabled.get():
+            self.review_label.grid()
+            self.review_frame.grid()
+            self.review_text.configure(state="normal")
+        else:
+            self.review_text.delete("1.0", tk.END)
+            self.review_text.configure(state="disabled")
+            self.confirm_button.configure(state="disabled")
+            self.review_label.grid_remove()
+            self.review_frame.grid_remove()
+
+    def _typing_in_review(self) -> bool:
+        """Return true when global shortcuts would conflict with review typing."""
+        return self.review_enabled.get() and self.focus_get() == self.review_text
+
+    def _space_shortcut(self, _event: tk.Event) -> str | None:
+        if self._typing_in_review():
+            return "break"
+        self.toggle_recording()
+        return None
+
+    def _repeat_shortcut(self, _event: tk.Event) -> str | None:
+        if self._typing_in_review():
+            return "break"
+        self.repeat_response()
+        return None
+
+    def _stop_shortcut(self, _event: tk.Event) -> str | None:
+        if self._typing_in_review():
+            return "break"
+        self.stop_speaking()
+        return None
+
+    def _clear_shortcut(self, _event: tk.Event) -> str | None:
+        if self._typing_in_review():
+            return "break"
+        self.clear_conversation()
+        return None
+
+    def _generate_answer(self, user_text: str, options: AnalysisOptions, speak_enabled: bool) -> None:
+        """Run the LLM only after the user has reviewed the transcription."""
+        try:
+            request_started_at = perf_counter()
+            print("[metrics] === LLM response started after transcript review ===", flush=True)
+            answer, emotion = self.assistant.respond(user_text, options)
+            answer_elapsed = perf_counter() - request_started_at
+            print(f"[metrics] Time until answer is ready: {answer_elapsed:.2f}s", flush=True)
+            self._queue_metric("Text response ready", answer_elapsed)
+            # Queue work for the main UI thread. Do not call Tkinter widgets here.
+            self.events.put(("answer", (user_text, answer, emotion, request_started_at, speak_enabled)))
+        except Exception as error:
+            print(f"[metrics] === Voice chat ended with error: {error} ===\n", flush=True)
+            self.events.put(("error", str(error)))
+
+    def _drain_events(self) -> None:
+        """Apply worker results to Tkinter widgets, then schedule the next check."""
+        while not self.events.empty():
+            kind, value = self.events.get()
+            if kind == "review":
+                user_text, _options = value
+                self.review_text.delete("1.0", tk.END)
+                self.review_text.insert("1.0", user_text)
+                self.confirm_button.configure(state="normal")
+                self.record_button.configure(state="normal")
+                self.status.set("Review or edit the text, then select Confirm and ask assistant.")
+            elif kind == "answer":
+                # Show the completed text before speech playback begins.
+                user_text, answer, emotion, request_started_at, speak_enabled = value
+                self._append(
+                    f"You: {user_text}\n\nText emotion: {emotion} "
+                    "(based on wording, not vocal tone)\n\nAssistant: "
+                    f"{answer}\n\n"
+                )
+                self.last_answer = answer
+                # The reviewed text is no longer needed once an answer is displayed.
+                self.review_text.delete("1.0", tk.END)
+                self.confirm_button.configure(state="disabled")
+                self.status.set("Response ready. It is displayed" + (" and being spoken." if speak_enabled else "."))
+                self.record_button.configure(state="normal")
+                if speak_enabled:
+                    self.assistant.speak(answer, request_started_at)
+                else:
+                    text_elapsed = perf_counter() - request_started_at
+                    print(f"[metrics] End-to-end text response: {text_elapsed:.2f}s", flush=True)
+                    self._apply_metric("End-to-end text response", text_elapsed)
+                    print("[metrics] === Voice chat ended (speech disabled) ===\n", flush=True)
+            elif kind == "metric":
+                name, seconds = value
+                self._apply_metric(name, seconds)
+            else:
+                self._show_error(value)
+                self.record_button.configure(state="normal")
+        self.after(100, self._drain_events)
+
+    def _append(self, text: str) -> None:
+        """Append text to the read-only transcript box and scroll to the newest line."""
+        # Temporarily enable the widget because it is normally protected from edits.
+        self.transcript.configure(state="normal")
+        self.transcript.insert(tk.END, text)
+        self.transcript.see(tk.END)
+        self.transcript.configure(state="disabled")
+
+    def _show_error(self, message: str) -> None:
+        """Show a recoverable error in both the status line and transcript panel."""
+        self.status.set("Error: " + message)
+        self._append("Error: " + message + "\n\n")
+
+    def repeat_response(self) -> None:
+        """Speak the most recent answer again without another model request."""
+        if not self.speak_enabled.get():
+            self.status.set("Audio output is disabled. Enable it to repeat a response.")
+        elif self.last_answer:
+            self.assistant.speak(self.last_answer)
+            self.status.set("Repeating the last response.")
+        else:
+            self.status.set("There is no response to repeat yet.")
+
+    def stop_speaking(self) -> None:
+        """Forward the Stop command to the speech component and update the UI."""
+        self.assistant.stop_speaking()
+        self.status.set("Speech stopped.")
+
+    def clear_conversation(self) -> None:
+        """Delete visible text and short-term GPT history for a new conversation."""
+        self.assistant.history.clear()
+        self.last_answer = ""
+        self.review_text.delete("1.0", tk.END)
+        self.confirm_button.configure(state="disabled")
+        self.transcript.configure(state="normal")
+        self.transcript.delete("1.0", tk.END)
+        self.transcript.configure(state="disabled")
+        self.status.set("Conversation cleared. Ready.")
+
+
+if __name__ == "__main__":
+    try:
+        # Load configuration, create the assistant and UI, then start Tkinter's loop.
+        App(VoiceAssistant(Settings.from_environment())).mainloop()
+    except Exception as exc:
+        # Startup failures (for example missing .env settings) are shown in the terminal.
+        raise SystemExit(f"Startup failed: {exc}") from exc
